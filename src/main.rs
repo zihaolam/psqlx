@@ -8,14 +8,19 @@ mod audit;
 mod config;
 mod exec;
 mod introspect;
+mod lease;
 mod output;
 mod policy;
 mod secrets;
 mod sqlparse;
+mod ssm;
+mod tunnel;
 
 use anyhow::{Context, Result, bail};
 use clap::{Args, Parser, Subcommand};
-use config::{Config, Connection, Mode, PasswordSource, Policy};
+use config::{
+    Config, Connection, ForwardKind, Mode, PasswordSource, Policy, SshConfig, SsmConfig, Transport,
+};
 use output::Format;
 use std::io::{IsTerminal, Read, Write};
 use std::path::PathBuf;
@@ -84,6 +89,10 @@ enum Cmd {
     #[command(subcommand)]
     Policy(PolicyCmd),
 
+    /// Manage tunnels (SSH, or AWS Session Manager)
+    #[command(subcommand)]
+    Tunnel(TunnelCmd),
+
     /// Show the audit log
     Audit {
         /// How many entries to show
@@ -93,6 +102,89 @@ enum Cmd {
 
     /// Print the instructions to hand to an agent
     Guide,
+}
+
+#[derive(Subcommand)]
+enum TunnelCmd {
+    /// Open the tunnel once interactively, so a host key, key passphrase or
+    /// expired AWS session gets dealt with before an agent hits it. Nothing is
+    /// left running afterwards
+    Test { connection: String },
+    /// List EC2 instances reachable through AWS Session Manager
+    Instances {
+        /// Only instances whose Name tag contains this
+        #[arg(value_name = "NAME")]
+        filter: Option<String>,
+        /// AWS profile (default: your active credentials)
+        #[arg(long, value_name = "NAME")]
+        aws_profile: Option<String>,
+        /// AWS region (default: your configured region)
+        #[arg(long, value_name = "REGION")]
+        aws_region: Option<String>,
+    },
+    /// Open a shared tunnel now, so the first query does not pay for it.
+    /// Not for connections with `reuse = off`
+    Open { connection: String },
+    /// Take a shared tunnel down now, without waiting for it to go idle
+    Close {
+        /// Connection name (omit with --all)
+        connection: Option<String>,
+        /// Close every shared tunnel
+        #[arg(long, conflicts_with = "connection")]
+        all: bool,
+    },
+    /// Show shared tunnels that are currently up
+    Status,
+    /// Internal: run the keeper process for a shared tunnel in the foreground
+    #[command(hide = true)]
+    Keep { connection: String },
+}
+
+#[derive(Args)]
+struct SetSsmArgs {
+    connection: String,
+    /// EC2 instance id (i-…), or any part of its Name tag
+    #[arg(long, value_name = "INSTANCE")]
+    target: Option<String>,
+    /// AWS profile to open the session with
+    #[arg(long, value_name = "NAME")]
+    aws_profile: Option<String>,
+    /// Region the instance runs in
+    #[arg(long, value_name = "REGION")]
+    aws_region: Option<String>,
+    /// Use whatever credentials the environment points at, not a named profile
+    #[arg(long, conflicts_with = "aws_profile")]
+    no_aws_profile: bool,
+    /// Take the region from AWS_REGION / your AWS config instead
+    #[arg(long, conflicts_with = "aws_region")]
+    no_aws_region: bool,
+    /// Remove the SSM tunnel from this connection
+    #[arg(long, conflicts_with_all = ["target", "aws_profile", "aws_region", "no_aws_profile", "no_aws_region"])]
+    none: bool,
+}
+
+#[derive(Args)]
+struct SetSshArgs {
+    connection: String,
+    /// SSH destination: an alias from ~/.ssh/config, or user@host
+    #[arg(long, value_name = "TARGET")]
+    host: Option<String>,
+    #[arg(long)]
+    user: Option<String>,
+    #[arg(long, value_name = "PORT")]
+    ssh_port: Option<u16>,
+    /// Private key to use (defaults to whatever ssh would pick)
+    #[arg(long, value_name = "PATH")]
+    identity_file: Option<String>,
+    /// Extra `-o Key=Value` passed to ssh. Repeatable
+    #[arg(long = "ssh-option", value_name = "KEY=VALUE")]
+    options: Vec<String>,
+    /// socket (default, no TCP port at all) | tcp
+    #[arg(long)]
+    forward: Option<String>,
+    /// Remove the SSH config from this connection
+    #[arg(long, conflicts_with_all = ["host", "user", "ssh_port", "identity_file", "forward"])]
+    none: bool,
 }
 
 #[derive(Subcommand)]
@@ -115,6 +207,11 @@ enum ConnCmd {
     Default { name: String },
     /// Store or replace the password in the OS keychain
     SetPassword { name: String },
+    /// Add, change, or remove the SSH tunnel for an existing connection
+    SetSsh(SetSshArgs),
+    /// Add, change, or remove the AWS Session Manager tunnel for an existing
+    /// connection
+    SetSsm(SetSsmArgs),
 }
 
 #[derive(Args)]
@@ -166,6 +263,44 @@ struct AddArgs {
     #[arg(long, default_value = "read-only")]
     mode: String,
 
+    /// Reach the database through this SSH host (an alias from ~/.ssh/config,
+    /// or user@host). --host/--port are then resolved *from* that host
+    #[arg(long, value_name = "TARGET")]
+    ssh: Option<String>,
+    /// SSH port, if not 22
+    #[arg(long, value_name = "PORT")]
+    ssh_port: Option<u16>,
+    /// Private key for the SSH host
+    #[arg(long, value_name = "PATH")]
+    ssh_key: Option<String>,
+    /// Extra `-o Key=Value` passed to ssh. Repeatable
+    #[arg(long = "ssh-option", value_name = "KEY=VALUE")]
+    ssh_options: Vec<String>,
+    /// Local end of the tunnel: socket (default) | tcp
+    #[arg(long, default_value = "socket")]
+    forward: String,
+
+    /// Idle timeout for the shared tunnel, e.g. 120s (the default), or `off`
+    /// to give every query its own tunnel
+    #[arg(long, value_name = "DURATION")]
+    reuse: Option<String>,
+
+    /// Reach the database through an AWS Session Manager port forward on this
+    /// EC2 instance (an `i-…` id, or part of its Name tag). No SSH key, no open
+    /// port — IAM only. --host/--port are then resolved *from* that instance
+    #[arg(long, value_name = "INSTANCE", conflicts_with_all = ["ssh", "ssh_port", "ssh_key", "ssh_options"])]
+    ssm: Option<String>,
+    /// AWS profile for the SSM session (default: your active credentials)
+    #[arg(long, value_name = "NAME")]
+    aws_profile: Option<String>,
+    /// AWS region the instance runs in (default: your configured region)
+    #[arg(long, value_name = "REGION")]
+    aws_region: Option<String>,
+
+    /// Don't ask about tunnels in the interactive wizard
+    #[arg(long)]
+    no_ssh: bool,
+
     /// Also make this the default connection
     #[arg(long)]
     set_default: bool,
@@ -192,6 +327,10 @@ struct EditArgs {
     sslmode: Option<String>,
     #[arg(long)]
     sslrootcert: Option<String>,
+    /// Idle timeout for the shared tunnel, e.g. 120s (the default), or `off`
+    /// to give every query its own tunnel
+    #[arg(long, value_name = "DURATION")]
+    reuse: Option<String>,
 }
 
 #[derive(Args)]
@@ -278,7 +417,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             schema,
             format,
         } => {
-            let (name, conn, client) = open(connection.as_deref()).await?;
+            let (name, conn, client, _tun) = open(connection.as_deref()).await?;
             let sets = introspect::tables(&client, &conn.policy, schema.as_deref()).await?;
             emit(&sets, &format, &name, &conn, None)
         }
@@ -287,16 +426,17 @@ async fn dispatch(cli: Cli) -> Result<()> {
                 Some(t) => (Some(arg1), t),
                 None => (None, arg1),
             };
-            let (name, conn, client) = open(conn_name.as_deref()).await?;
+            let (name, conn, client, _tun) = open(conn_name.as_deref()).await?;
             let sets = introspect::describe(&client, &conn.policy, &table).await?;
             emit(&sets, &format, &name, &conn, None)
         }
         Cmd::Schemas { connection, format } => {
-            let (name, conn, client) = open(connection.as_deref()).await?;
+            let (name, conn, client, _tun) = open(connection.as_deref()).await?;
             let sets = introspect::schemas(&client, &conn.policy).await?;
             emit(&sets, &format, &name, &conn, None)
         }
         Cmd::Policy(p) => policy_cmd(p),
+        Cmd::Tunnel(t) => tunnel_cmd(t),
         Cmd::Audit { tail } => {
             for line in audit::tail(tail)? {
                 println!("{line}");
@@ -376,8 +516,11 @@ async fn query_cmd(args: QueryArgs) -> Result<()> {
     Format::parse(&args.format)?;
     let started = Instant::now();
 
+    // Ephemeral by default: the forward is created here and cancelled when
+    // `_tun` drops at the end of this function.
+    let _tun = tunnel::open(&name, conn, false)?;
     let password = secrets::resolve(&name, &conn.password)?;
-    let client = exec::connect(conn, password).await?;
+    let client = exec::connect(conn, &_tun.endpoint, password).await?;
 
     let opts = exec::RunOptions {
         max_rows: policy.max_rows,
@@ -433,13 +576,19 @@ fn read_sql(sql: Option<String>, file: Option<&PathBuf>) -> Result<String> {
 }
 
 /// Open a connection for the read-only introspection commands.
-async fn open(name: Option<&str>) -> Result<(String, Connection, tokio_postgres::Client)> {
+///
+/// The returned `Tunnel` must be held for as long as the client is used — when
+/// it drops, an ephemeral forward is cancelled.
+async fn open(
+    name: Option<&str>,
+) -> Result<(String, Connection, tokio_postgres::Client, tunnel::Tunnel)> {
     let cfg = Config::load()?;
     let (name, conn) = cfg.resolve(name.or(env_default().as_deref()))?;
     let conn = conn.clone();
+    let tun = tunnel::open(&name, &conn, false)?;
     let password = secrets::resolve(&name, &conn.password)?;
-    let client = exec::connect(&conn, password).await?;
-    Ok((name, conn, client))
+    let client = exec::connect(&conn, &tun.endpoint, password).await?;
+    Ok((name, conn, client, tun))
 }
 
 fn emit(
@@ -456,6 +605,22 @@ fn emit(
     stdout.flush()?;
 
     // Diagnostics go to stderr so stdout stays parseable.
+    //
+    // Truncation is also reported here, not only in-band: CSV has no comment
+    // syntax, so a clipped CSV would otherwise be indistinguishable from a
+    // complete one. A partial result must never look whole.
+    if sets.iter().any(|s| s.truncated) {
+        let capped: Vec<String> = sets
+            .iter()
+            .filter(|s| s.truncated)
+            .map(|s| format!("{} rows", s.row_count()))
+            .collect();
+        eprintln!(
+            "-- psqlx: WARNING: result truncated to {} by the max_rows policy; \
+             add LIMIT or pass --max-rows N for more",
+            capped.join(", ")
+        );
+    }
     if let Some(note) = note {
         eprintln!("-- psqlx: {name} [{}] {note}", conn.policy.mode.as_str());
     }
@@ -476,6 +641,8 @@ async fn connection_cmd(cmd: ConnCmd) -> Result<()> {
         ConnCmd::Default { name } => conn_default(&name),
         ConnCmd::SetPassword { name } => conn_set_password(&name),
         ConnCmd::Test { name } => conn_test(&name).await,
+        ConnCmd::SetSsh(args) => conn_set_ssh(args),
+        ConnCmd::SetSsm(args) => conn_set_ssm(args),
     }
 }
 
@@ -559,10 +726,75 @@ async fn conn_add(args: AddArgs) -> Result<()> {
         }
     }
 
+    // --- tunnel ----------------------------------------------------------
+    let mut ssh: Option<SshConfig> = None;
+    let mut ssm: Option<SsmConfig> = None;
+    if let Some(target) = args.ssh.clone() {
+        ssh = Some(SshConfig {
+            host: target,
+            user: None,
+            port: args.ssh_port,
+            identity_file: args.ssh_key.clone(),
+            options: args.ssh_options.clone(),
+            forward: ForwardKind::parse(&args.forward)?,
+        });
+    } else if let Some(target) = args.ssm.clone() {
+        ssm = Some(SsmConfig {
+            target,
+            profile: args.aws_profile.clone(),
+            region: args.aws_region.clone(),
+        });
+    } else if interactive && !args.no_ssh && args.url.is_none() {
+        eprintln!("\nHow do you reach this database?");
+        eprintln!("  1) directly — it is reachable from this machine");
+        eprintln!("  2) through an SSH bastion");
+        eprintln!("  3) through AWS Session Manager (no key, no open port, IAM only)");
+        match prompt("Choice", Some("1"))?.trim() {
+            "2" => {
+                eprintln!(
+                    "  Anything in ~/.ssh/config for this host still applies \
+                     (ProxyJump, IdentityFile, User, agent forwarding)."
+                );
+                let target = prompt("SSH host (alias from ~/.ssh/config, or user@host)", None)?;
+                let key = prompt_optional("SSH key (optional, blank = let ssh decide)")?;
+                ssh = Some(SshConfig {
+                    host: target,
+                    user: None,
+                    port: None,
+                    identity_file: key,
+                    options: vec![],
+                    forward: ForwardKind::Socket,
+                });
+                eprintln!(
+                    "\n  Now the database address — as reachable *from* the bastion,\n  \
+                     not from this machine."
+                );
+            }
+            "3" => {
+                eprintln!("  See what is reachable with `psqlx tunnel instances`.");
+                let target = prompt("EC2 instance (i-… id, or part of its Name tag)", None)?;
+                let profile = prompt_optional("AWS profile (blank = your active credentials)")?;
+                let region = prompt_optional("AWS region (blank = your AWS config / AWS_REGION)")?;
+                ssm = Some(SsmConfig {
+                    target,
+                    profile,
+                    region,
+                });
+                eprintln!(
+                    "\n  Now the database address — as reachable *from* the instance,\n  \
+                     not from this machine. For Postgres on the instance itself that is \
+                     127.0.0.1:5432."
+                );
+            }
+            _ => {}
+        }
+    }
+
     // --- fields, prompting for whatever is still missing ----------------
+    let host_default = if ssh.is_some() { None } else { Some("127.0.0.1") };
     let host = match host {
         Some(h) => h,
-        None if interactive => prompt("Host", Some("127.0.0.1"))?,
+        None if interactive => prompt("Host", host_default)?,
         None => bail!("--host is required (or pass --url)"),
     };
     let port = match port {
@@ -624,8 +856,14 @@ async fn conn_add(args: AddArgs) -> Result<()> {
     let _ = explicit_source;
 
     // --- remaining optional fields --------------------------------------
+    // Over a Unix socket forward, TLS is neither checkable nor needed — the hop
+    // is already inside SSH — so don't ask a question with only one answer.
+    let socket_forward = ssh
+        .as_ref()
+        .is_some_and(|s| s.forward == ForwardKind::Socket);
     let sslmode = match sslmode {
         Some(s) => s,
+        None if socket_forward => "disable".to_string(),
         None if interactive => prompt("SSL mode", Some("prefer"))?,
         None => "prefer".to_string(),
     };
@@ -635,6 +873,7 @@ async fn conn_add(args: AddArgs) -> Result<()> {
     }
 
     let mode = Mode::parse(&args.mode)?;
+    let reuse = parse_reuse(args.reuse.as_deref())?;
     let conn = Connection {
         description,
         host,
@@ -645,6 +884,9 @@ async fn conn_add(args: AddArgs) -> Result<()> {
         sslmode,
         sslrootcert: args.sslrootcert.clone(),
         connect_timeout: "10s".into(),
+        ssh,
+        ssm,
+        reuse,
         policy: Policy {
             mode,
             ..Policy::default()
@@ -655,6 +897,22 @@ async fn conn_add(args: AddArgs) -> Result<()> {
     if interactive {
         eprintln!("\n  name      {name}");
         eprintln!("  target    {}", conn.summary());
+        if let Some(s) = &conn.ssh {
+            eprintln!("  tunnel    ssh, {} forward", s.forward.as_str());
+        }
+        if conn.ssm.is_some() {
+            eprintln!("  tunnel    ssm, loopback port forward");
+        }
+        if conn.ssh.is_some() || conn.ssm.is_some() {
+            match conn.reuse_timeout()? {
+                Some(d) => eprintln!(
+                    "  reuse     shared across queries, dropped after {}s idle{}",
+                    d.as_secs(),
+                    if conn.reuse_is_default() { " (default)" } else { "" }
+                ),
+                None => eprintln!("  reuse     off (every query opens its own tunnel)"),
+            }
+        }
         eprintln!("  sslmode   {}", conn.sslmode);
         eprintln!("  password  {} (never printed back)", conn.password.label());
         eprintln!("  policy    {}", mode.as_str());
@@ -704,7 +962,7 @@ async fn conn_add(args: AddArgs) -> Result<()> {
 
 /// Connect and return a one-line description of the server.
 async fn conn_probe(name: &str) -> Result<String> {
-    let (_, conn, client) = open(Some(name)).await?;
+    let (_, conn, client, _tun) = open(Some(name)).await?;
     let sets = introspect::probe(&client, &conn.policy).await?;
     let row = sets
         .first()
@@ -790,6 +1048,47 @@ fn conn_show(name: &str) -> Result<()> {
     if let Some(ca) = &c.sslrootcert {
         println!("sslrootcert:     {ca}");
     }
+    match c.reuse_timeout()? {
+        Some(d) => println!(
+            "reuse:           shared tunnel, dropped after {}s idle{}",
+            d.as_secs(),
+            if c.reuse_is_default() { " (default)" } else { "" }
+        ),
+        None => println!("reuse:           off (every query opens its own tunnel)"),
+    }
+    if let Some(s) = &c.ssm {
+        println!();
+        println!("ssm.target:            {}", s.target);
+        println!(
+            "ssm.profile:           {}",
+            s.profile.as_deref().unwrap_or("(active credentials)")
+        );
+        println!(
+            "ssm.region:            {}",
+            s.region.as_deref().unwrap_or("(AWS_REGION / aws config)")
+        );
+        println!("ssm.forward:           tcp (Session Manager binds a loopback port)");
+        println!("ssm.lifetime:          {}", lifetime(c)?);
+    }
+    match &c.ssh {
+        None if c.ssm.is_some() => {}
+        None => println!("ssh:             none (host/port used directly)"),
+        Some(s) => {
+            println!();
+            println!("ssh.host:              {}", s.target());
+            if let Some(p) = s.port {
+                println!("ssh.port:              {p}");
+            }
+            if let Some(k) = &s.identity_file {
+                println!("ssh.identity_file:     {k}");
+            }
+            if !s.options.is_empty() {
+                println!("ssh.options:           {}", s.options.join(", "));
+            }
+            println!("ssh.forward:           {}", s.forward.as_str());
+            println!("ssh.lifetime:          {}", lifetime(c)?);
+        }
+    }
     println!();
     print_policy(&c.policy);
     Ok(())
@@ -836,10 +1135,99 @@ fn conn_edit(args: EditArgs) -> Result<()> {
     if let Some(v) = args.sslrootcert {
         c.sslrootcert = Some(v);
     }
+    let mut reuse_note = None;
+    let mut sharing_off = false;
+    if let Some(v) = &args.reuse {
+        c.reuse = parse_reuse(Some(v))?;
+        let idle = c.reuse_timeout()?;   // validates, and resolves "off"
+
+        sharing_off = idle.is_none();
+        reuse_note = Some(match idle {
+            Some(d) => format!(
+                "Tunnels are now shared across queries, dropped after {}s idle.",
+                d.as_secs()
+            ),
+            None => "Tunnel sharing is off: each query opens and closes its own.".to_string(),
+        });
+    }
     let summary = c.summary();
+    let updated = c.clone();
     cfg.save()?;
     println!("Updated '{}' -> {}", args.name, summary);
+    if let Some(n) = reuse_note {
+        println!("{n}");
+    }
+    // Sharing turned off, or the tunnel now points somewhere else: either way
+    // the one that is up was opened for settings that no longer exist.
+    if sharing_off && tunnel::close(&args.name)? {
+        println!("Closed the shared tunnel that was up.");
+    } else {
+        retire_stale_tunnel(&args.name, &updated)?;
+    }
     Ok(())
+}
+
+/// Close a shared tunnel that was opened for a configuration this connection no
+/// longer has.
+///
+/// A query would refuse to borrow it anyway — the fingerprint check in
+/// `lease::check` sees to that — but it would keep running until then, and an
+/// SSM session nobody is going to use should not sit open in the account.
+fn retire_stale_tunnel(name: &str, conn: &Connection) -> Result<bool> {
+    let Some(l) = lease::read(name) else {
+        return Ok(false);
+    };
+    if l.fingerprint == lease::fingerprint(conn) {
+        return Ok(false);
+    }
+    let closed = tunnel::close(name)?;
+    if closed {
+        println!("Closed the shared tunnel that was open for the previous settings.");
+    }
+    Ok(closed)
+}
+
+/// What `--reuse <value>` means: a duration, or "off" in any of the spellings
+/// someone would reach for. Validated here so a typo is a usage error rather
+/// than something a keeper discovers later, in a log file.
+fn parse_reuse(value: Option<&str>) -> Result<Option<String>> {
+    let Some(raw) = value.map(str::trim) else {
+        return Ok(None); // not given: the connection inherits the default
+    };
+    // "off" is stored, not represented by an absent key: absent means "use the
+    // default", so dropping the key would silently turn sharing back on.
+    if raw.is_empty()
+        || matches!(
+            raw.to_ascii_lowercase().as_str(),
+            "off" | "none" | "no" | "false" | "0"
+        )
+    {
+        return Ok(Some("off".to_string()));
+    }
+    config::parse_duration(raw).with_context(|| format!("invalid --reuse '{raw}'"))?;
+    Ok(Some(raw.to_string()))
+}
+
+/// How long this connection's tunnel lives, in words.
+fn lifetime(conn: &Connection) -> Result<String> {
+    Ok(match conn.reuse_timeout()? {
+        Some(d) => format!(
+            "shared across queries, dropped after {}s idle{}",
+            d.as_secs(),
+            if conn.reuse_is_default() { " (default)" } else { "" }
+        ),
+        None => "one query, then torn down".to_string(),
+    })
+}
+
+/// "45s" / "3m 20s" / "1h 4m" — for a status table, not for parsing back.
+fn human(d: std::time::Duration) -> String {
+    let s = d.as_secs();
+    match s {
+        0..=59 => format!("{s}s"),
+        60..=3599 => format!("{}m {}s", s / 60, s % 60),
+        _ => format!("{}h {}m", s / 3600, (s % 3600) / 60),
+    }
 }
 
 fn conn_rm(name: &str) -> Result<()> {
@@ -851,6 +1239,7 @@ fn conn_rm(name: &str) -> Result<()> {
         cfg.default_connection = cfg.connections.keys().next().cloned();
     }
     cfg.save()?;
+    let _ = tunnel::close(name);
     secrets::delete(name)?;
     println!("Removed connection '{name}' and its stored password.");
     Ok(())
@@ -892,7 +1281,7 @@ fn conn_set_password(name: &str) -> Result<()> {
 }
 
 async fn conn_test(name: &str) -> Result<()> {
-    let (name, conn, client) = open(Some(name)).await?;
+    let (name, conn, client, _tun) = open(Some(name)).await?;
     let sets = introspect::probe(&client, &conn.policy).await?;
     print!("{}", output::render(&sets, Format::Table)?);
     eprintln!(
@@ -900,6 +1289,351 @@ async fn conn_test(name: &str) -> Result<()> {
         conn.policy.mode.as_str()
     );
     Ok(())
+}
+
+fn conn_set_ssh(args: SetSshArgs) -> Result<()> {
+    let mut cfg = Config::load()?;
+    let c = cfg
+        .connections
+        .get_mut(&args.connection)
+        .with_context(|| format!("unknown connection '{}'", args.connection))?;
+
+    if args.none {
+        if c.ssh.take().is_none() {
+            bail!("connection '{}' has no SSH tunnel configured", args.connection);
+        }
+        cfg.save()?;
+        let _ = tunnel::close(&args.connection);
+        println!(
+            "Removed the SSH tunnel from '{}'. Its host/port are now used directly.",
+            args.connection
+        );
+        return Ok(());
+    }
+
+    let ssh = match c.ssh.as_mut() {
+        Some(existing) => existing,
+        None => {
+            if c.ssm.is_some() {
+                bail!(
+                    "'{}' already reaches its database through AWS Session Manager, and the two \
+                     are alternatives.\nDrop that first: psqlx conn set-ssm {} --none",
+                    args.connection,
+                    args.connection
+                );
+            }
+            let host = args.host.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "'{}' has no SSH tunnel yet — pass --host <ssh-target> to add one",
+                    args.connection
+                )
+            })?;
+            c.ssh = Some(SshConfig {
+                host,
+                user: None,
+                port: None,
+                identity_file: None,
+                options: vec![],
+                forward: ForwardKind::default(),
+            });
+            c.ssh.as_mut().unwrap()
+        }
+    };
+
+    if let Some(v) = args.host {
+        ssh.host = v;
+    }
+    if let Some(v) = args.user {
+        ssh.user = Some(v);
+    }
+    if let Some(v) = args.ssh_port {
+        ssh.port = Some(v);
+    }
+    if let Some(v) = args.identity_file {
+        ssh.identity_file = Some(v);
+    }
+    if !args.options.is_empty() {
+        ssh.options = args.options;
+    }
+    if let Some(v) = &args.forward {
+        ssh.forward = ForwardKind::parse(v)?;
+    }
+
+    let forward = ssh.forward;
+    let summary = c.summary();
+    let updated = c.clone();
+    cfg.save()?;
+    println!("Updated '{}' -> {summary}", args.connection);
+    retire_stale_tunnel(&args.connection, &updated)?;
+    println!("Tunnel: {} forward, {}", forward.as_str(), lifetime(&updated)?);
+    println!("\nOpen it once interactively so any host key or passphrase is dealt with:");
+    println!("  psqlx tunnel test {}", args.connection);
+    Ok(())
+}
+
+fn conn_set_ssm(args: SetSsmArgs) -> Result<()> {
+    let mut cfg = Config::load()?;
+    let c = cfg
+        .connections
+        .get_mut(&args.connection)
+        .with_context(|| format!("unknown connection '{}'", args.connection))?;
+
+    if args.none {
+        if c.ssm.take().is_none() {
+            bail!(
+                "connection '{}' has no SSM tunnel configured",
+                args.connection
+            );
+        }
+        cfg.save()?;
+        let _ = tunnel::close(&args.connection);
+        println!(
+            "Removed the SSM tunnel from '{}'. Its host/port are now used directly.",
+            args.connection
+        );
+        return Ok(());
+    }
+
+    let ssm = match c.ssm.as_mut() {
+        Some(existing) => existing,
+        None => {
+            if c.ssh.is_some() {
+                bail!(
+                    "'{}' already reaches its database through an SSH tunnel, and the two are \
+                     alternatives.\nDrop that first: psqlx conn set-ssh {} --none",
+                    args.connection,
+                    args.connection
+                );
+            }
+            let target = args.target.clone().ok_or_else(|| {
+                anyhow::anyhow!(
+                    "'{}' has no SSM tunnel yet — pass --target <instance> to add one \
+                     (`psqlx tunnel instances` lists them)",
+                    args.connection
+                )
+            })?;
+            c.ssm = Some(SsmConfig {
+                target,
+                profile: None,
+                region: None,
+            });
+            c.ssm.as_mut().unwrap()
+        }
+    };
+
+    if let Some(v) = args.target {
+        ssm.target = v;
+    }
+    if let Some(v) = args.aws_profile {
+        ssm.profile = Some(v);
+    }
+    if args.no_aws_profile {
+        ssm.profile = None;
+    }
+    if let Some(v) = args.aws_region {
+        ssm.region = Some(v);
+    }
+    if args.no_aws_region {
+        ssm.region = None;
+    }
+
+    let summary = c.summary();
+    let host = c.host.clone();
+    let port = c.port;
+    let updated = c.clone();
+    cfg.save()?;
+    println!("Updated '{}' -> {summary}", args.connection);
+    retire_stale_tunnel(&args.connection, &updated)?;
+    println!("Tunnel: SSM port forward on a loopback port, {}", lifetime(&updated)?);
+    println!("Database address, as seen from the instance: {host}:{port}");
+    println!("\nOpen it once to check the credentials and the instance:");
+    println!("  psqlx tunnel test {}", args.connection);
+    Ok(())
+}
+
+// ---------------------------------------------------------------------------
+// tunnels
+// ---------------------------------------------------------------------------
+
+fn tunnel_cmd(cmd: TunnelCmd) -> Result<()> {
+    match cmd {
+        TunnelCmd::Test { connection } => {
+            let cfg = Config::load()?;
+            let (name, conn) = cfg.resolve(Some(&connection))?;
+            let shared = conn.reuse_timeout()?;
+            let via = match conn.transport()? {
+                Transport::Direct => bail!(
+                    "connection '{name}' has no tunnel configured, so there is nothing to open \
+                     — it connects to {}:{} directly.\n\
+                     Add one with `psqlx conn set-ssh {name} --host <ssh-target>` or \
+                     `psqlx conn set-ssm {name} --target <instance>`.",
+                    conn.host,
+                    conn.port
+                ),
+                Transport::Ssh(_) => "ssh",
+                Transport::Ssm(_) => "ssm",
+            };
+            // interactive = true: allow passphrase and host-key prompts here,
+            // which is the whole point of doing this once up front.
+            //
+            // Deliberately ephemeral even when the connection shares tunnels: a
+            // diagnostic that left a keeper running behind it would be a
+            // surprise, and `psqlx tunnel open` is the way to ask for one.
+            let tun = tunnel::open_ephemeral(&name, conn, true)?;
+            println!(
+                "Tunnel to {} came up at {}",
+                conn.summary(),
+                tun.endpoint.describe()
+            );
+            drop(tun);
+            println!("Torn down again — this check leaves nothing running.");
+            match via {
+                "ssh" => println!("Agent queries will now work without prompting."),
+                _ => println!(
+                    "Your AWS credentials and the instance are both good; agent queries will work."
+                ),
+            }
+            match shared {
+                Some(idle) => println!(
+                    "\nQueries share one tunnel and drop it after {}s idle.\n  \
+                     psqlx tunnel open {name}   start it now\n  \
+                     psqlx tunnel status        see what is up",
+                    idle.as_secs()
+                ),
+                None => println!(
+                    "\nThis connection has `reuse = \"off\"`: every query opens and closes its \
+                     own tunnel."
+                ),
+            }
+            Ok(())
+        }
+        TunnelCmd::Open { connection } => {
+            let cfg = Config::load()?;
+            let (name, conn) = cfg.resolve(Some(&connection))?;
+            let idle = conn.reuse_timeout()?.ok_or_else(|| {
+                anyhow::anyhow!(
+                    "'{name}' has `reuse = \"off\"`, so there is nothing to open — every query \
+                     opens and closes its own tunnel.\nTurn sharing back on with \
+                     `psqlx conn edit {name} --reuse {}`.",
+                    config::DEFAULT_REUSE
+                )
+            })?;
+            // Borrow it, then let go: the keeper stays, the borrow does not.
+            let tun = tunnel::open(&name, conn, true)?;
+            println!(
+                "Shared tunnel for '{name}' is up at {}",
+                tun.endpoint.describe()
+            );
+            drop(tun);
+            println!(
+                "It will be torn down after {}s with nothing using it, or now with \
+                 `psqlx tunnel close {name}`.",
+                idle.as_secs()
+            );
+            Ok(())
+        }
+        TunnelCmd::Close { connection, all } => {
+            let names = match (&connection, all) {
+                (Some(n), _) => vec![n.clone()],
+                (None, true) => tunnel::status()?.into_iter().map(|s| s.name).collect(),
+                (None, false) => bail!("name a connection, or pass --all"),
+            };
+            if names.is_empty() {
+                println!("No shared tunnels are up.");
+                return Ok(());
+            }
+            for name in names {
+                if tunnel::close(&name)? {
+                    println!("Closed the shared tunnel for '{name}'.");
+                } else {
+                    println!("No shared tunnel for '{name}'.");
+                }
+            }
+            Ok(())
+        }
+        TunnelCmd::Status => {
+            let rows = tunnel::status()?;
+            if rows.is_empty() {
+                println!("No shared tunnels are up.");
+                return Ok(());
+            }
+            let mut set = output::ResultSet {
+                columns: vec![
+                    "connection".into(),
+                    "via".into(),
+                    "endpoint".into(),
+                    "keeper".into(),
+                    "up for".into(),
+                    "idle".into(),
+                    "expires in".into(),
+                ],
+                ..Default::default()
+            };
+            for r in rows {
+                let expires = r.idle_timeout.saturating_sub(r.idle);
+                set.rows.push(vec![
+                    Some(r.name),
+                    Some(r.kind),
+                    Some(r.endpoint),
+                    Some(if r.live {
+                        format!("pid {}", r.keeper_pid)
+                    } else {
+                        "gone (stale)".to_string()
+                    }),
+                    Some(human(r.age)),
+                    Some(human(r.idle)),
+                    Some(if r.live { human(expires) } else { "-".into() }),
+                ]);
+            }
+            print!("{}", output::render(&[set], Format::Table)?);
+            Ok(())
+        }
+        TunnelCmd::Keep { connection } => {
+            let cfg = Config::load()?;
+            let (name, conn) = cfg.resolve(Some(&connection))?;
+            tunnel::keep(&name, conn)
+        }
+        TunnelCmd::Instances {
+            filter,
+            aws_profile,
+            aws_region,
+        } => {
+            let cfg = SsmConfig {
+                target: String::new(),
+                profile: aws_profile,
+                region: aws_region,
+            };
+            let rows = ssm::list(&cfg, filter.as_deref().unwrap_or(""))?;
+            if rows.is_empty() {
+                println!("No running instances found. Check the AWS profile and region.");
+                return Ok(());
+            }
+            let mut set = output::ResultSet {
+                columns: vec!["name".into(), "instance".into(), "ssm".into()],
+                ..Default::default()
+            };
+            for r in rows {
+                set.rows.push(vec![
+                    Some(r.name),
+                    Some(r.id),
+                    Some(
+                        if r.online {
+                            "online"
+                        } else {
+                            "no agent"
+                        }
+                        .to_string(),
+                    ),
+                ]);
+            }
+            print!("{}", output::render(&[set], Format::Table)?);
+            eprintln!(
+                "-- psqlx: only 'online' instances can take a session. Use a name or an id as \
+                 --target."
+            );
+            Ok(())
+        }
+    }
 }
 
 // ---------------------------------------------------------------------------

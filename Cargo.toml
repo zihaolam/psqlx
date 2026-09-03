@@ -9,7 +9,9 @@ anyhow = "1"
 chrono = { version = "0.4", features = ["clock"] }
 clap = { version = "4", features = ["derive", "wrap_help"] }
 dirs = "5"
-keyring = { version = "3", features = ["apple-native"] }
+# setpgid/killpg: an SSM forward is `aws` plus a session-manager-plugin child,
+# and only a process-group signal takes both down. See src/tunnel.rs.
+libc = "0.2"
 native-tls = "0.2"
 postgres-native-tls = "0.5"
 rpassword = "7"
@@ -20,6 +22,16 @@ tokio-postgres = "0.7"
 toml = "0.8"
 unicode-width = "0.2"
 url = "2"
+
+# The credential store is platform-specific. `keyring` gates each backend behind
+# a feature, and a target with no backend enabled silently falls back to an
+# in-memory mock store — passwords would appear to save and then vanish.
+[target.'cfg(target_os = "macos")'.dependencies]
+keyring = { version = "3", features = ["apple-native"] }
+
+# Secret Service (gnome-keyring, KWallet) with the pure-Rust crypto backend.
+[target.'cfg(target_os = "linux")'.dependencies]
+keyring = { version = "3", features = ["linux-native-sync-persistent", "crypto-rust"] }
 
 [profile.release]
 opt-level = 2

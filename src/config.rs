@@ -36,6 +36,17 @@ pub fn config_path() -> Result<PathBuf> {
     Ok(base_dir()?.join("config.toml"))
 }
 
+/// Where tunnel sockets and ssh control sockets live. Mode 0700.
+///
+/// Unix socket paths max out around 104 bytes on macOS, and both the forward
+/// socket and the ssh control socket live here, so this needs to stay short.
+pub fn run_dir() -> Result<PathBuf> {
+    let dir = ensure_base_dir()?.join("run");
+    fs::create_dir_all(&dir).with_context(|| format!("creating {}", dir.display()))?;
+    fs::set_permissions(&dir, fs::Permissions::from_mode(0o700))?;
+    Ok(dir)
+}
+
 // ---------------------------------------------------------------------------
 // Config
 // ---------------------------------------------------------------------------
@@ -89,6 +100,17 @@ impl Config {
     }
 }
 
+/// Idle timeout for a tunnel when the connection does not say otherwise.
+///
+/// Sharing is the default because the alternative costs a full SSH handshake
+/// or — worse — a whole Session Manager session per query, and an agent runs a
+/// lot of queries. What that trades away is written up in the README: while a
+/// shared tunnel is up, it is a standing forward. Two minutes covers a burst of
+/// agent work and expires long before you have forgotten about it.
+///
+/// `reuse = "off"` on a connection restores one tunnel per query.
+pub const DEFAULT_REUSE: &str = "120s";
+
 fn default_port() -> u16 {
     5432
 }
@@ -119,8 +141,33 @@ pub struct Connection {
     pub sslrootcert: Option<String>,
     #[serde(default = "default_connect_timeout")]
     pub connect_timeout: String,
+    /// When set, psqlx opens the SSH forward itself instead of expecting one to
+    /// already exist. `host`/`port` above are then resolved *from the SSH host*.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssh: Option<SshConfig>,
+    /// Same idea, through AWS Session Manager instead of SSH. Mutually
+    /// exclusive with `ssh`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub ssm: Option<SsmConfig>,
+    /// Keep the tunnel up between invocations, and tear it down after this
+    /// long with nothing using it (e.g. `"120s"`, or `"off"`).
+    ///
+    /// Unset means [`DEFAULT_REUSE`]. `"off"` is stored as a value rather than
+    /// by removing the key, because an absent key means "use the default" —
+    /// deleting it would turn sharing back on.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub reuse: Option<String>,
     #[serde(default)]
     pub policy: Policy,
+}
+
+/// How psqlx reaches the database.
+#[derive(Debug)]
+pub enum Transport<'a> {
+    /// `host`/`port` are reachable from this machine already.
+    Direct,
+    Ssh(&'a SshConfig),
+    Ssm(&'a SsmConfig),
 }
 
 impl Connection {
@@ -128,9 +175,57 @@ impl Connection {
         parse_duration(&self.connect_timeout).context("connect_timeout")
     }
 
+    /// Which forward, if any, this connection needs.
+    ///
+    /// `ssh` and `ssm` are two ways to answer the same question, so having both
+    /// is a config error rather than something to resolve by precedence — a
+    /// silent winner would tunnel through a host the reader did not expect.
+    pub fn transport(&self) -> Result<Transport<'_>> {
+        match (&self.ssh, &self.ssm) {
+            (Some(_), Some(_)) => bail!(
+                "this connection has both an `ssh` and an `ssm` tunnel configured, and they are \
+                 alternatives.\nKeep one: `psqlx conn set-ssh <name> --none` or \
+                 `psqlx conn set-ssm <name> --none`."
+            ),
+            (Some(ssh), None) => Ok(Transport::Ssh(ssh)),
+            (None, Some(ssm)) => Ok(Transport::Ssm(ssm)),
+            (None, None) => Ok(Transport::Direct),
+        }
+    }
+
+    /// How long a shared tunnel may sit idle before it is torn down, or `None`
+    /// if this connection does not share tunnels at all.
+    ///
+    /// A zero duration is treated as "off" rather than "expire instantly",
+    /// which is what someone writing `reuse = "0s"` means.
+    pub fn reuse_timeout(&self) -> Result<Option<Duration>> {
+        let raw = self.reuse.as_deref().unwrap_or(DEFAULT_REUSE).trim();
+        if raw.is_empty()
+            || matches!(
+                raw.to_ascii_lowercase().as_str(),
+                "off" | "none" | "no" | "false"
+            )
+        {
+            return Ok(None);
+        }
+        let d = parse_duration(raw).context("reuse")?;
+        Ok(if d.is_zero() { None } else { Some(d) })
+    }
+
+    /// Is this connection using the built-in idle timeout rather than one
+    /// somebody chose? Only affects how settings are printed.
+    pub fn reuse_is_default(&self) -> bool {
+        self.reuse.is_none()
+    }
+
     /// One-line summary, safe to print (never contains a secret).
     pub fn summary(&self) -> String {
-        format!("{}@{}:{}/{}", self.user, self.host, self.port, self.database)
+        let base = format!("{}@{}:{}/{}", self.user, self.host, self.port, self.database);
+        match (&self.ssh, &self.ssm) {
+            (Some(s), _) => format!("{base} via ssh:{}", s.target()),
+            (None, Some(s)) => format!("{base} via ssm:{}", s.target),
+            (None, None) => base,
+        }
     }
 }
 
@@ -162,6 +257,98 @@ impl PasswordSource {
             PasswordSource::Command { .. } => "command".into(),
         }
     }
+}
+
+// ---------------------------------------------------------------------------
+// SSH
+// ---------------------------------------------------------------------------
+
+/// What the local end of the forward is.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "kebab-case")]
+pub enum ForwardKind {
+    /// A Unix domain socket under `~/.psqlx/run/`. No TCP port exists at all,
+    /// so nothing can reach the database by connecting to localhost. The default.
+    Socket,
+    /// A loopback TCP port. Needed if you want end-to-end TLS to the database,
+    /// or if your setup cannot use Unix socket forwards.
+    Tcp,
+}
+
+impl Default for ForwardKind {
+    fn default() -> Self {
+        ForwardKind::Socket
+    }
+}
+
+impl ForwardKind {
+    pub fn as_str(&self) -> &'static str {
+        match self {
+            ForwardKind::Socket => "socket",
+            ForwardKind::Tcp => "tcp",
+        }
+    }
+    pub fn parse(s: &str) -> Result<ForwardKind> {
+        match s.trim().to_ascii_lowercase().as_str() {
+            "socket" | "unix" => Ok(ForwardKind::Socket),
+            "tcp" | "port" => Ok(ForwardKind::Tcp),
+            other => bail!("unknown forward kind '{other}' (want socket or tcp)"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SshConfig {
+    /// SSH destination: an alias from `~/.ssh/config`, or `user@host`.
+    /// Everything in your ssh config for that host still applies — ProxyJump,
+    /// IdentityFile, User, Port, agent forwarding.
+    pub host: String,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub user: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub port: Option<u16>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub identity_file: Option<String>,
+    /// Extra `-o Key=Value` options passed straight through to ssh.
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    pub options: Vec<String>,
+    #[serde(default)]
+    pub forward: ForwardKind,
+}
+
+impl SshConfig {
+    /// The `user@host` (or bare alias) to hand to ssh.
+    pub fn target(&self) -> String {
+        match &self.user {
+            Some(u) if !self.host.contains('@') => format!("{u}@{}", self.host),
+            _ => self.host.clone(),
+        }
+    }
+}
+
+// ---------------------------------------------------------------------------
+// AWS SSM (Session Manager)
+// ---------------------------------------------------------------------------
+
+/// A forward through AWS Session Manager instead of SSH: no key, no public IP,
+/// no open security-group port — IAM only.
+///
+/// There is no `forward` field. Session Manager's local end is always a
+/// loopback TCP port, so the Unix-socket option the SSH path defaults to does
+/// not exist here; see `src/ssm.rs`.
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SsmConfig {
+    /// An EC2 instance id (`i-…`), or any part of the instance's `Name` tag —
+    /// resolved to an id at query time, so a replaced instance needs no edit.
+    pub target: String,
+    /// AWS profile to use. Unset means whatever credentials the environment
+    /// already points at (`AWS_PROFILE`, SSO, an instance role).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub profile: Option<String>,
+    /// Region the instance runs in. Unset means `AWS_REGION` / the region in
+    /// your AWS config.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub region: Option<String>,
 }
 
 // ---------------------------------------------------------------------------
@@ -308,5 +495,73 @@ mod tests {
     #[test]
     fn default_policy_is_read_only() {
         assert_eq!(Policy::default().mode, Mode::ReadOnly);
+    }
+
+    fn conn(toml_extra: &str) -> Connection {
+        let base = r#"
+            host = "127.0.0.1"
+            port = 5432
+            database = "app"
+            user = "bot"
+        "#;
+        toml::from_str(&format!("{base}{toml_extra}")).unwrap()
+    }
+
+    #[test]
+    fn transport_picks_the_configured_tunnel() {
+        assert!(matches!(conn("").transport().unwrap(), Transport::Direct));
+        assert!(matches!(
+            conn("[ssh]\nhost = \"bastion\"\n").transport().unwrap(),
+            Transport::Ssh(_)
+        ));
+        assert!(matches!(
+            conn("[ssm]\ntarget = \"i-0abc\"\n").transport().unwrap(),
+            Transport::Ssm(_)
+        ));
+    }
+
+    /// Two tunnels is a mistake, not a precedence question: picking one silently
+    /// would forward through a host the config's reader did not expect.
+    #[test]
+    fn transport_refuses_both_ssh_and_ssm() {
+        let c = conn("[ssh]\nhost = \"bastion\"\n\n[ssm]\ntarget = \"i-0abc\"\n");
+        let err = c.transport().unwrap_err().to_string();
+        assert!(err.contains("alternatives"), "got: {err}");
+    }
+
+    /// Sharing is on unless a connection opts out, and opting out has to
+    /// survive a save: `reuse` is absent for "use the default", so "off" is
+    /// stored as a value rather than by deleting the key.
+    #[test]
+    fn sharing_is_the_default_and_off_is_explicit() {
+        let default = conn("").reuse_timeout().unwrap();
+        assert_eq!(default, Some(parse_duration(DEFAULT_REUSE).unwrap()));
+        assert!(conn("").reuse_is_default());
+
+        for off in ["off", "none", "no", "false", "0s", ""] {
+            let c = conn(&format!("reuse = \"{off}\"\n"));
+            assert_eq!(c.reuse_timeout().unwrap(), None, "reuse = '{off}'");
+            assert!(!c.reuse_is_default());
+        }
+
+        let explicit = conn("reuse = \"5m\"\n");
+        assert_eq!(
+            explicit.reuse_timeout().unwrap(),
+            Some(Duration::from_secs(300))
+        );
+        assert!(!explicit.reuse_is_default());
+
+        // Round-trips: an opted-out connection must still be opted out after a
+        // save, and the saved form must not be an absent key.
+        let text = toml::to_string(&conn("reuse = \"off\"\n")).unwrap();
+        assert!(text.contains("reuse = \"off\""), "{text}");
+        let back: Connection = toml::from_str(&text).unwrap();
+        assert_eq!(back.reuse_timeout().unwrap(), None);
+    }
+
+    #[test]
+    fn summary_names_the_ssm_target() {
+        let s = conn("[ssm]\ntarget = \"insurance-prod\"\n").summary();
+        assert_eq!(s, "bot@127.0.0.1:5432/app via ssm:insurance-prod");
     }
 }

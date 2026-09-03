@@ -8,6 +8,7 @@
 //! anything.
 
 use crate::config::{Connection, Mode, Policy};
+use crate::tunnel::Endpoint;
 use crate::output::ResultSet;
 use crate::policy::{Kind, Plan};
 use anyhow::{Context, Result, bail};
@@ -30,11 +31,13 @@ pub struct RunOutcome {
 
 /// Open a connection. Panics are impossible here; every failure is an Err with
 /// a message that says what to check.
-pub async fn connect(conn: &Connection, password: Option<String>) -> Result<Client> {
+pub async fn connect(
+    conn: &Connection,
+    endpoint: &Endpoint,
+    password: Option<String>,
+) -> Result<Client> {
     let mut cfg = tokio_postgres::Config::new();
-    cfg.host(&conn.host)
-        .port(conn.port)
-        .dbname(&conn.database)
+    cfg.dbname(&conn.database)
         .user(&conn.user)
         .application_name("psqlx")
         .connect_timeout(conn.connect_timeout()?);
@@ -42,7 +45,25 @@ pub async fn connect(conn: &Connection, password: Option<String>) -> Result<Clie
         cfg.password(pw);
     }
 
-    let mode = conn.sslmode.trim().to_ascii_lowercase();
+    // Over a Unix socket there is no hostname to verify a certificate against,
+    // and the hop to the bastion is already inside SSH, so TLS is both
+    // meaningless and impossible to check. Use a TCP forward if you need
+    // end-to-end TLS all the way to the database.
+    let mut sslmode = conn.sslmode.trim().to_ascii_lowercase();
+    match endpoint {
+        Endpoint::Direct { host, port } => {
+            cfg.host(host).port(*port);
+        }
+        Endpoint::Tcp { port } => {
+            cfg.host("127.0.0.1").port(*port);
+        }
+        Endpoint::UnixSocket { dir, port } => {
+            cfg.host_path(dir).port(*port);
+            sslmode = "disable".to_string();
+        }
+    }
+
+    let mode = sslmode;
     let (ssl_mode, verify) = match mode.as_str() {
         "disable" => (SslMode::Disable, None),
         "allow" | "prefer" => (SslMode::Prefer, Some(false)),
@@ -61,7 +82,7 @@ pub async fn connect(conn: &Connection, password: Option<String>) -> Result<Clie
             let (client, connection) = cfg
                 .connect(NoTls)
                 .await
-                .with_context(|| format!("connecting to {}:{}", conn.host, conn.port))?;
+                .with_context(|| format!("connecting to {}", endpoint.describe()))?;
             tokio::spawn(async move {
                 if let Err(e) = connection.await {
                     eprintln!("psqlx: connection closed: {e}");
@@ -91,7 +112,7 @@ pub async fn connect(conn: &Connection, password: Option<String>) -> Result<Clie
             let (client, connection) = cfg
                 .connect(connector)
                 .await
-                .with_context(|| format!("connecting to {}:{}", conn.host, conn.port))?;
+                .with_context(|| format!("connecting to {}", endpoint.describe()))?;
             tokio::spawn(async move {
                 if let Err(e) = connection.await {
                     eprintln!("psqlx: connection closed: {e}");
