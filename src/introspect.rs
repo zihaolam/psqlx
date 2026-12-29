@@ -11,7 +11,7 @@ use anyhow::{Context, Result};
 use tokio_postgres::Client;
 use tokio_postgres::types::ToSql;
 
-async fn begin_read_only(client: &Client, policy: &Policy) -> Result<()> {
+pub async fn begin_read_only(client: &Client, policy: &Policy) -> Result<()> {
     client
         .simple_query("BEGIN TRANSACTION READ ONLY")
         .await
@@ -27,7 +27,7 @@ async fn begin_read_only(client: &Client, policy: &Policy) -> Result<()> {
     Ok(())
 }
 
-async fn collect(
+pub async fn collect(
     client: &Client,
     sql: &str,
     params: &[&(dyn ToSql + Sync)],

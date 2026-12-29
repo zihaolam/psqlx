@@ -5,6 +5,7 @@
 //! Every connection is read-only unless you deliberately say otherwise.
 
 mod audit;
+mod catalog;
 mod config;
 mod exec;
 mod introspect;
@@ -85,6 +86,11 @@ enum Cmd {
         format: String,
     },
 
+    /// Show the whole schema at once, from a saved copy that is checked against
+    /// the live database on every use
+    #[command(visible_alias = "cat")]
+    Catalog(CatalogArgs),
+
     /// Show or change a connection's policy
     #[command(subcommand)]
     Policy(PolicyCmd),
@@ -101,7 +107,11 @@ enum Cmd {
     },
 
     /// Print the instructions to hand to an agent
-    Guide,
+    Guide {
+        /// Print them as a skill file, for ~/.claude/skills/psqlx/SKILL.md
+        #[arg(long)]
+        skill: bool,
+    },
 }
 
 #[derive(Subcommand)]
@@ -334,6 +344,27 @@ struct EditArgs {
 }
 
 #[derive(Args)]
+struct CatalogArgs {
+    /// Connection name, then any tables to show in full. Without tables: an
+    /// index of every table and its keys. The connection can be left out when
+    /// there is a default.
+    #[arg(value_name = "CONNECTION] [TABLE")]
+    args: Vec<String>,
+    /// Find tables and columns by a word in their name, comment or enum values
+    #[arg(long, value_name = "WORD", conflicts_with = "json")]
+    search: Option<String>,
+    /// Restrict to one schema
+    #[arg(long)]
+    schema: Option<String>,
+    /// Rebuild the saved copy even if the schema has not changed
+    #[arg(long)]
+    refresh: bool,
+    /// Print the full structure as JSON
+    #[arg(long)]
+    json: bool,
+}
+
+#[derive(Args)]
 struct QueryArgs {
     /// Connection name, then SQL. With one argument, the default connection is
     /// used and the argument is the SQL.
@@ -435,6 +466,7 @@ async fn dispatch(cli: Cli) -> Result<()> {
             let sets = introspect::schemas(&client, &conn.policy).await?;
             emit(&sets, &format, &name, &conn, None)
         }
+        Cmd::Catalog(a) => catalog_cmd(a).await,
         Cmd::Policy(p) => policy_cmd(p),
         Cmd::Tunnel(t) => tunnel_cmd(t),
         Cmd::Audit { tail } => {
@@ -443,7 +475,10 @@ async fn dispatch(cli: Cli) -> Result<()> {
             }
             Ok(())
         }
-        Cmd::Guide => {
+        Cmd::Guide { skill } => {
+            if skill {
+                print!("{SKILL_HEADER}");
+            }
             print!("{}", guide_text());
             Ok(())
         }
@@ -534,6 +569,11 @@ async fn query_cmd(args: QueryArgs) -> Result<()> {
             entry.error = Some(format!("{e:#}"));
             entry.duration_ms = Some(started.elapsed().as_millis());
             audit::record_quietly(&entry);
+            if e.downcast_ref::<exec::PgError>().is_some_and(|p| p.is_unknown_name()) {
+                if let Some(hint) = schema_hint(&client, &policy, &name, conn, &sql, &e).await {
+                    return Err(anyhow::anyhow!("{e:#}\nCATALOG: {hint}"));
+                }
+            }
             return Err(e);
         }
     };
@@ -547,6 +587,93 @@ async fn query_cmd(args: QueryArgs) -> Result<()> {
 
     let note = exec::transaction_note(&policy, &outcome, &plan);
     emit(&outcome.sets, &args.format, &name, conn, Some(&note))
+}
+
+/// For a query that named something that does not exist: what does. Best effort,
+/// because the caller already has the real error to report.
+async fn schema_hint(
+    client: &tokio_postgres::Client,
+    policy: &Policy,
+    name: &str,
+    conn: &Connection,
+    sql: &str,
+    error: &anyhow::Error,
+) -> Option<String> {
+    let (cat, _) = catalog::load(client, policy, name, conn, false).await.ok()?;
+    let identifiers: Vec<String> = sqlparse::split(sql)
+        .ok()?
+        .iter()
+        .flat_map(|s| s.identifiers())
+        .collect();
+    cat.hint_for(&format!("{error:#}"), &identifiers)
+}
+
+// ---------------------------------------------------------------------------
+// catalog
+// ---------------------------------------------------------------------------
+
+async fn catalog_cmd(args: CatalogArgs) -> Result<()> {
+    let cfg = Config::load()?;
+    let default = env_default().or_else(|| cfg.default_connection.clone());
+    // The first argument is a connection if it names one. If it does not and
+    // there is a default, it is a table; without a default it is a typo, and
+    // `resolve` says which connections exist.
+    let (conn_name, tables) = match args.args.split_first() {
+        Some((first, rest)) if cfg.connections.contains_key(first) || default.is_none() => {
+            (Some(first.clone()), rest)
+        }
+        _ => (default, args.args.as_slice()),
+    };
+    if !tables.is_empty() && (args.search.is_some() || args.schema.is_some()) {
+        bail!("give table names, or --search / --schema, not both");
+    }
+    let (name, conn) = cfg.resolve(conn_name.as_deref())?;
+
+    let live = async {
+        let (_, conn, client, _tun) = open(Some(&name)).await?;
+        catalog::load(&client, &conn.policy, &name, &conn, args.refresh).await
+    }
+    .await;
+    let (cat, status) = match live {
+        Ok((cat, catalog::Freshness::Verified)) => (cat, "schema unchanged".to_string()),
+        Ok((cat, catalog::Freshness::Rebuilt)) => (cat, "read from the database".to_string()),
+        // A saved schema still helps an agent to write a query while a tunnel
+        // is down, provided it is told that nothing vouches for it.
+        Err(e) => match catalog::read(&name, conn).filter(|_| !args.refresh) {
+            Some(cat) => {
+                eprintln!("psqlx: {e:#}");
+                let status = format!(
+                    "WARNING: could not reach the database; this is the copy from {} and may be out of date",
+                    cat.built_at
+                );
+                (cat, status)
+            }
+            None => return Err(e),
+        },
+    };
+
+    let selected = if tables.is_empty() {
+        cat.in_schema(args.schema.as_deref())?
+    } else {
+        cat.named(tables)?
+    };
+    let text = if args.json {
+        serde_json::to_string_pretty(&selected)? + "\n"
+    } else if let Some(word) = &args.search {
+        catalog::render_search(&selected, word)
+    } else if tables.is_empty() {
+        catalog::render_index(&selected)
+    } else {
+        catalog::render_details(&cat, &selected)
+    };
+    let mut stdout = std::io::stdout().lock();
+    stdout.write_all(text.as_bytes())?;
+    stdout.flush()?;
+    if args.search.is_some() && text.is_empty() {
+        eprintln!("-- psqlx: nothing matches");
+    }
+    eprintln!("-- psqlx: {name} catalog, {} tables and views, {status}", cat.tables.len());
+    Ok(())
 }
 
 /// Heuristic for the one-positional case: does this look like SQL rather than a
@@ -1240,6 +1367,7 @@ fn conn_rm(name: &str) -> Result<()> {
     }
     cfg.save()?;
     let _ = tunnel::close(name);
+    catalog::remove(name);
     secrets::delete(name)?;
     println!("Removed connection '{name}' and its stored password.");
     Ok(())
@@ -1818,6 +1946,13 @@ fn confirm(question: &str, default_yes: bool) -> Result<bool> {
     }
 }
 
+const SKILL_HEADER: &str = "---
+name: psqlx
+description: Query Postgres databases through psqlx, the policy-guarded CLI. Use whenever a task needs data or schema from a database, or the user names a psqlx connection. Covers how to learn the schema in one call instead of probing table by table.
+---
+
+";
+
 fn guide_text() -> String {
     r#"psqlx — database access for agents
 
@@ -1825,10 +1960,17 @@ You do not have, and do not need, database credentials. Connections are
 pre-configured. Use these commands:
 
   psqlx conn list                       list the connections you can use
+  psqlx catalog <conn>                  every table and its keys, in one call
+  psqlx catalog <conn> <table>...       columns, enum values, keys, indexes
+  psqlx catalog <conn> --search <word>  find a table or column by name
   psqlx query <conn> "<sql>"            run SQL
-  psqlx tables <conn>                   list tables and views
-  psqlx describe <conn> <table>         columns, indexes, constraints
-  psqlx schemas <conn>                  list schemas
+  psqlx tables <conn>                   list tables with row counts and sizes
+
+Start with `psqlx catalog <conn>`, then name every table you need in ONE
+`psqlx catalog <conn> <table> <table>` call. Do not probe with
+information_schema, pg_catalog, `select * ... limit 1`, or a describe per table.
+The catalog is checked against the live schema each time, so it is never stale
+after a migration unless it prints a WARNING.
 
 Notes:
 
@@ -1839,8 +1981,9 @@ Notes:
     --max-rows N.
   * Output is an aligned table by default. Use --format json when you want to
     parse it, or --format csv / --format markdown.
-  * psql meta-commands (\d, \dt, \l) do not work. Use `psqlx describe` and
-    `psqlx tables` instead.
+  * If a query names a table or column that does not exist, the error lists the
+    real ones on a CATALOG line. Fix the query from that.
+  * psql meta-commands (\d, \dt, \l) do not work. Use `psqlx catalog`.
   * A rejected query exits with status 3 and explains which rule it hit.
     Rewrite the query as a read; do not try to work around the policy.
 
@@ -1848,7 +1991,7 @@ Examples:
 
   psqlx query prod "select count(*) from users where created_at > now() - interval '7 days'"
   psqlx query prod --format json "select id, email from users limit 5"
-  psqlx describe prod public.orders
+  psqlx catalog prod orders order_items
 "#
     .to_string()
 }
