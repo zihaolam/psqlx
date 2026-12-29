@@ -357,6 +357,8 @@ it survives edits and upgrades rather than reverting to the default.
 psqlx connection list                  # which connections exist
 psqlx query prod "select 1"            # run SQL
 psqlx query prod --format json "..."   # json | csv | markdown | table
+psqlx catalog prod                     # every table and its keys, in one call
+psqlx catalog prod users orders        # those tables in full
 psqlx tables prod                      # list tables and views
 psqlx describe prod public.users       # columns, indexes, constraints
 psqlx schemas prod
@@ -379,12 +381,56 @@ If you set a default connection, the name can be dropped entirely —
 containing whitespace, `*` or `;` is treated as SQL, otherwise as a connection
 name.
 
+## The schema catalog
+
+A new agent session knows nothing about your schema, so left alone it probes:
+list the tables, describe one, describe the next. `psqlx catalog` answers in one
+call instead.
+
+```sh
+psqlx catalog prod                     # index: every table, its keys, what they point at
+psqlx catalog prod claims injuries     # full detail: columns, enum values, keys, indexes
+psqlx catalog prod --search quantum    # match on names, comments and enum values
+psqlx catalog prod --schema public     # one schema
+psqlx catalog prod --json              # everything, for a script
+```
+
+The schema is saved in `~/.psqlx/catalog/<conn>.json`, once per connection, so
+every repository and session on the machine shares it. It holds structure only:
+no rows are read. Column defaults, check constraints and comments are part of
+the structure and are saved as written.
+
+**There is no expiry time.** Each use hashes the transaction ids (`xmin`) on the
+rows of Postgres's own system catalogs. Every DDL statement writes new row
+versions there, so any migration changes the hash and the catalog is rebuilt;
+inserts, updates, `ANALYZE` and `VACUUM` do not touch it. The check takes a few
+milliseconds and needs no extension, trigger or extra privilege. `TRUNCATE` and
+`GRANT` can cause a rebuild that was not needed, which costs one more query.
+
+If the database cannot be reached, the saved copy is printed with a warning
+that it may be out of date.
+
+A query that fails on an unknown table or column uses the catalog too, so the
+agent can correct it without looking anything up:
+
+```
+psqlx: ERROR: column "nickname" does not exist
+CATALOG: the real columns are:
+  public.pets(id, owner_id, nick)
+```
+
 ## Wire it into your agent
 
 Two steps. First, give the agent the brief:
 
 ```sh
 psqlx guide >> CLAUDE.md
+```
+
+Or install it once for every repository, as a Claude Code skill:
+
+```sh
+mkdir -p ~/.claude/skills/psqlx && psqlx guide --skill > ~/.claude/skills/psqlx/SKILL.md
 ```
 
 Second, stop it reading the config directory, so it cannot pull credentials out
@@ -394,7 +440,7 @@ of the keychain or the config file by going around the CLI. In Claude Code's
 ```json
 {
   "permissions": {
-    "allow": ["Bash(psqlx query:*)", "Bash(psqlx tables:*)", "Bash(psqlx describe:*)"],
+    "allow": ["Bash(psqlx query:*)", "Bash(psqlx catalog:*)", "Bash(psqlx tables:*)", "Bash(psqlx describe:*)"],
     "deny": ["Read(~/.psqlx/**)", "Bash(psqlx conn:*)", "Bash(psqlx policy:*)"]
   }
 }
@@ -677,7 +723,7 @@ Two things worth doing regardless:
 ## Development
 
 ```sh
-cargo test              # 69 tests, no database and no network required
+cargo test              # no database and no network required
 cargo install --path .  # rebuild and update ~/.cargo/bin/psqlx
 ```
 
@@ -686,6 +732,12 @@ because the failure mode for shared tunnels is a *process* left behind rather
 than a wrong answer: it asserts that a keeper expires and cleans up, that a
 borrower does not delete the forward's socket, that `kill -9` on a keeper leaves
 no orphan, and that without `reuse` nothing outlives the command.
+
+`tests/catalog.rs` needs a real Postgres, so it is skipped unless you ask for it:
+
+```sh
+PSQLX_TEST_PG=postgres://postgres@127.0.0.1:5432/scratch cargo test --test catalog -- --ignored
+```
 
 The rest of the suite covers the parts where a mistake would be quiet rather
 than loud: the lexer (dollar quotes, `E''` escapes, nested block comments, quoted
@@ -703,6 +755,7 @@ Layout:
 | `policy.rs` | Statement classification and the allow/deny rules |
 | `exec.rs` | Connecting, the read-only transaction, row caps |
 | `introspect.rs` | Catalog queries behind `tables` / `describe` / `schemas` |
+| `catalog.rs` | The saved schema, its fingerprint, and hints for failed queries |
 | `config.rs` | `config.toml` and policy types |
 | `tunnel.rs` | Per-query SSH / Session Manager forwards and their teardown |
 | `ssm.rs` | `aws ssm start-session`, instance-name resolution, AWS error hints |

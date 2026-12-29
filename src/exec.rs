@@ -15,6 +15,7 @@ use anyhow::{Context, Result, bail};
 use native_tls::{Certificate, TlsConnector};
 use postgres_native_tls::MakeTlsConnector;
 use tokio_postgres::config::SslMode;
+use tokio_postgres::error::SqlState;
 use tokio_postgres::{Client, NoTls, SimpleQueryMessage};
 
 pub struct RunOptions {
@@ -264,6 +265,29 @@ async fn exec_one(client: &Client, sql: &str, display: &str, verb: &str) -> Resu
     Ok(rs)
 }
 
+/// An error Postgres reported, with its SQLSTATE kept so a caller can react to
+/// the kind of failure without matching on the text.
+#[derive(Debug)]
+pub struct PgError {
+    message: String,
+    code: SqlState,
+}
+
+impl PgError {
+    /// The query named a table or column that is not there.
+    pub fn is_unknown_name(&self) -> bool {
+        self.code == SqlState::UNDEFINED_TABLE || self.code == SqlState::UNDEFINED_COLUMN
+    }
+}
+
+impl std::fmt::Display for PgError {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
+impl std::error::Error for PgError {}
+
 /// Turn a tokio-postgres error into something a human (or an agent) can act on.
 fn pretty_pg_error(e: tokio_postgres::Error) -> anyhow::Error {
     if let Some(db) = e.as_db_error() {
@@ -277,7 +301,10 @@ fn pretty_pg_error(e: tokio_postgres::Error) -> anyhow::Error {
         if let Some(p) = db.position() {
             msg.push_str(&format!("\nPOSITION: {p:?}"));
         }
-        anyhow::anyhow!(msg)
+        anyhow::Error::new(PgError {
+            message: msg,
+            code: db.code().clone(),
+        })
     } else {
         anyhow::anyhow!(e)
     }
