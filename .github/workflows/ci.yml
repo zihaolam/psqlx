@@ -1,88 +1,101 @@
-name: Release
+name: CI
 
+# A pull request is tested and built. A merge to main is also released: nobody
+# pushes a tag, the release job makes it.
 on:
+  pull_request:
   push:
-    tags:
-      - "v*"
+    branches: [main]
+    paths-ignore: ["**.md"]
   workflow_dispatch:
-    inputs:
-      tag:
-        description: "Existing tag to build and release (e.g. v0.1.0)"
-        required: true
-        type: string
 
 permissions:
-  contents: write
+  contents: read
 
+# Releases run one at a time, because each picks the next free version number.
+# A newer push to a pull request replaces the older run.
 concurrency:
-  group: release-${{ github.event.inputs.tag || github.ref }}
-  cancel-in-progress: false
+  group: ci-${{ github.ref }}
+  cancel-in-progress: ${{ github.event_name == 'pull_request' }}
 
 env:
   BIN_NAME: psqlx
   CARGO_TERM_COLOR: always
 
 jobs:
-  plan:
-    name: Resolve tag
-    runs-on: ubuntu-22.04
+  version:
+    name: Pick version
+    runs-on: ubuntu-24.04
     outputs:
-      tag: ${{ steps.resolve.outputs.tag }}
-      version: ${{ steps.resolve.outputs.version }}
-      prerelease: ${{ steps.resolve.outputs.prerelease }}
+      version: ${{ steps.pick.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ github.event.inputs.tag || github.ref }}
 
-      - name: Resolve tag and check it matches Cargo.toml
-        id: resolve
+      # Cargo.toml holds the major and minor version, and the lowest patch. To
+      # start 0.2, set it to 0.2.0; otherwise leave it alone.
+      - name: Take the patch after the last tag
+        id: pick
         run: |
           set -euo pipefail
-          tag="${{ github.event.inputs.tag || github.ref_name }}"
-          version="${tag#v}"
-          manifest="$(grep -m1 '^version = ' Cargo.toml | sed -E 's/version = "(.*)"/\1/')"
-          if [ "$version" != "$manifest" ]; then
-            echo "::error::tag $tag implies version $version, but Cargo.toml says $manifest"
-            exit 1
-          fi
-          case "$tag" in
-            *-*) prerelease=true ;;
-            *)   prerelease=false ;;
-          esac
-          {
-            echo "tag=$tag"
-            echo "version=$version"
-            echo "prerelease=$prerelease"
-          } >> "$GITHUB_OUTPUT"
-          echo "Releasing $tag (prerelease=$prerelease)"
+          manifest="$(sed -nE 's/^version = "(.*)"/\1/p' Cargo.toml | head -1)"
+          minor="${manifest%.*}"
+          patch="${manifest##*.}"
+          last="$(git ls-remote --tags --refs origin "v$minor.*" \
+            | sed -nE 's#.*refs/tags/v[0-9]+\.[0-9]+\.([0-9]+)$#\1#p' | sort -n | tail -1)"
+          if [ -n "$last" ] && [ "$last" -ge "$patch" ]; then patch=$((last + 1)); fi
+          echo "version=$minor.$patch" | tee -a "$GITHUB_OUTPUT"
+
+  live-schema:
+    name: Catalog against Postgres 18
+    runs-on: ubuntu-24.04
+    services:
+      postgres:
+        image: postgres:18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports: ["5432:5432"]
+        options: >-
+          --health-cmd pg_isready --health-interval 2s
+          --health-timeout 5s --health-retries 20
+    steps:
+      - uses: actions/checkout@v4
+      - name: Install build dependencies
+        run: |
+          sudo apt-get update
+          sudo apt-get install -y --no-install-recommends pkg-config libssl-dev libdbus-1-dev
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo test --locked --test catalog -- --ignored
+        env:
+          PSQLX_TEST_PG: postgres://postgres@127.0.0.1:5432/postgres
 
   build:
     name: Build ${{ matrix.target }}
-    needs: plan
+    needs: version
     runs-on: ${{ matrix.os }}
     strategy:
       fail-fast: false
       matrix:
         include:
           - target: aarch64-apple-darwin
-            os: macos-14
+            os: macos-15
             native: true
           # Cross-compiled from the arm64 runner; the Apple toolchain ships both
           # slices, so this needs no extra linker setup.
           - target: x86_64-apple-darwin
-            os: macos-14
+            os: macos-15
             native: false
+          # The oldest Ubuntu image, because the binary needs at least the glibc
+          # that it was built against.
           - target: x86_64-unknown-linux-gnu
             os: ubuntu-22.04
             native: true
           - target: aarch64-unknown-linux-gnu
             os: ubuntu-22.04-arm
             native: true
+    env:
+      VERSION: ${{ needs.version.outputs.version }}
     steps:
       - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.plan.outputs.tag }}
 
       # Not every runner image ships rustup (the arm64 Linux image does not).
       - name: Install Rust
@@ -111,6 +124,15 @@ jobs:
         with:
           key: ${{ matrix.target }}
 
+      # So that `psqlx --version` names the release. Both files, or --locked
+      # refuses. Not committed.
+      - name: Stamp version
+        shell: bash
+        run: |
+          set -euo pipefail
+          perl -0pi -e 's/^version = ".*?"/version = "$ENV{VERSION}"/m' Cargo.toml
+          perl -0pi -e 's/(name = "psqlx"\nversion = )".*?"/$1"$ENV{VERSION}"/' Cargo.lock
+
       - name: Test
         if: matrix.native
         run: cargo test --locked --target ${{ matrix.target }}
@@ -123,7 +145,7 @@ jobs:
         shell: bash
         run: |
           set -euo pipefail
-          name="${BIN_NAME}-${{ needs.plan.outputs.tag }}-${{ matrix.target }}"
+          name="${BIN_NAME}-v${VERSION}-${{ matrix.target }}"
           mkdir -p "dist/$name"
           cp "target/${{ matrix.target }}/release/${BIN_NAME}" "dist/$name/"
           cp README.md "dist/$name/"
@@ -139,13 +161,12 @@ jobs:
 
   release:
     name: Publish release
-    needs: [plan, build]
-    runs-on: ubuntu-22.04
+    if: github.event_name != 'pull_request' && github.ref == 'refs/heads/main'
+    needs: [version, live-schema, build]
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
     steps:
-      - uses: actions/checkout@v4
-        with:
-          ref: ${{ needs.plan.outputs.tag }}
-
       - uses: actions/download-artifact@v4
         with:
           path: dist
@@ -158,20 +179,18 @@ jobs:
           sha256sum *.tar.gz > SHA256SUMS
           cat SHA256SUMS
 
-      # Re-running the workflow for a tag that already has a release replaces the
-      # assets instead of failing.
+      # Creates the tag on the commit that was built. Re-running this job for a
+      # release that already exists replaces the assets instead of failing.
       - name: Publish
         env:
           GH_TOKEN: ${{ github.token }}
-          TAG: ${{ needs.plan.outputs.tag }}
+          GH_REPO: ${{ github.repository }}
+          TAG: v${{ needs.version.outputs.version }}
         run: |
           set -euo pipefail
           if gh release view "$TAG" >/dev/null 2>&1; then
             gh release upload "$TAG" dist/* --clobber
           else
             gh release create "$TAG" dist/* \
-              --title "$TAG" \
-              --generate-notes \
-              --verify-tag \
-              ${{ needs.plan.outputs.prerelease == 'true' && '--prerelease' || '' }}
+              --target "$GITHUB_SHA" --title "$TAG" --generate-notes
           fi

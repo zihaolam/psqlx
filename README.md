@@ -727,6 +727,10 @@ cargo test              # no database and no network required
 cargo install --path .  # rebuild and update ~/.cargo/bin/psqlx
 ```
 
+Every merge to `main` is released: CI runs the tests, builds the four binaries,
+and publishes them under the next patch version. Do not push tags by hand. To
+start a new minor version, set it in `Cargo.toml` (`0.2.0`) in the pull request.
+
 `tests/shared_tunnel.rs` drives the real binary against a stub `ssh` on PATH,
 because the failure mode for shared tunnels is a *process* left behind rather
 than a wrong answer: it asserts that a keeper expires and cleans up, that a
